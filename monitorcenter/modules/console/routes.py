@@ -297,10 +297,10 @@ def api_upload():
             return jsonify({"ok": True, "duplicate": True, "id": dup["id"], "result": dup["result"],
                             "marks": dup["marks"]}), 200
 
-        data, errors = ingest.parse_external(conn, raw)
+        data, errors, warnings = ingest.parse_external(conn, raw)
         if errors:
             conn.rollback()   # discard check items auto-created during parsing
-            return jsonify({"ok": False, "errors": errors}), 400
+            return jsonify({"ok": False, "errors": errors, "warnings": warnings}), 400
 
         if data["new_model"] is not None:
             nm = data["new_model"]
@@ -331,12 +331,13 @@ def api_upload():
         old = data["_superseded"]
         db.audit(conn, data["operator"], "test_created", tid, data["serial_no"], {
             "result": data["result"], "marks": data["marks"], "model_id": data["model_id"],
-            "retest": bool(old), "source": "api", "ext_result": data["ext_result"]})
+            "retest": bool(old), "source": "api", "ext_result": data["ext_result"],
+            "warnings": warnings})
         if old:
             db.audit(conn, data["operator"], "test_superseded", tid, data["serial_no"], {"count": old})
         conn.commit()
         return jsonify({"ok": True, "id": tid, "result": data["result"], "marks": data["marks"],
-                        "retest": bool(old)})
+                        "retest": bool(old), "warnings": warnings})
     except Exception:
         conn.rollback()
         current_app.logger.exception("console api upload failed")

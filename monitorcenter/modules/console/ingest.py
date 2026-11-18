@@ -1,6 +1,8 @@
 """Parse an externally produced console test JSON into the form-equivalent `data` dict.
 
-No Flask here. Entry point: parse_external(conn, raw) -> (data, errors).
+No Flask here. Entry point: parse_external(conn, raw) -> (data, errors, warnings).
+Errors (missing SN/operator/model, unknown sanitize method, bad grade/condition, EPS without HDD info)
+reject the upload. Unknown item statuses are only warnings: key item -> Fail, secondary -> N/A.
 
 !! The field names below are the CearTrack *canonical* upload format. They are a placeholder until
 !! the colleague's real sample JSON is available — adapt `_normalize()` (the only place that knows
@@ -23,7 +25,8 @@ Canonical format:
 }
 
 Inspection-tool format (also accepted): brand / serial / model / tech / outcome / dataSanitization
-("ND-No Data") / mark ("-scratch -dirty" -> cosmetic) / storageSize / storageType / hddSn / hddTravelerId,
+("factory_reset_pass", "eps_fail", "no_storage", "drive_failure", ... -> method + result via _SAN_VALUES;
+legacy "ND-No Data" codes still work) / mark ("-scratch -dirty" -> cosmetic) / storageSize / storageType / hddSn / hddTravelerId,
 "results": [{"id": "video_port", "label": "Video Port", "type": "Key", "result": "pass"}, ...].
 With "results", every reported item is stored (ids mapped via _ALIASES, unknown ids auto-create a
 check item); the model's configured item list is not used as a filter.
@@ -77,16 +80,36 @@ def _first(raw: dict, *keys):
     return None
 
 
-def _method(v) -> str:
-    """'ND-No Data' / 'No data' / 'Factory Reset' -> logic.METHODS entry; unknown kept as-is (validated later)."""
+# Inspection-tool combined value (method + result) -> (logic.METHODS entry, sanitize result).
+_SAN_VALUES = {
+    "factory_reset_pass": ("Factory Reset", "Pass"),
+    "factory_reset_fail": ("Factory Reset", "Fail"),
+    "eps_pass": ("EPS", "Pass"),
+    "eps_fail": ("EPS", "Fail"),
+    "no_storage": ("No data", "N/A"),
+    "drive_failure": ("Factory Reset", "Fail"),
+}
+
+
+def _sanitize(v) -> tuple[str, str]:
+    """'factory_reset_fail' / 'ND-No Data' / 'Factory Reset' -> (logic.METHODS entry, implied result or "").
+    Unknown method kept as-is (rejected later)."""
     s = _text(v)
     if not s:
-        return ""
+        return "", ""
+    key = _norm(s.replace("-", " ").replace("_", " ")).replace(" ", "_")
+    if key in _SAN_VALUES:
+        return _SAN_VALUES[key]
     by_name = {_norm(m): m for m in logic.METHODS}
     if _norm(s) in by_name:
-        return by_name[_norm(s)]
+        return by_name[_norm(s)], ""
     code, _, rest = s.partition("-")
-    return _SAN_CODES.get(code.strip().upper()) or by_name.get(_norm(rest)) or s
+    return _SAN_CODES.get(code.strip().upper()) or by_name.get(_norm(rest)) or s, ""
+
+
+def _unknown_status(item_type: str) -> str:
+    """Unrecognised item status: key items count as Fail (conservative), secondary as N/A."""
+    return "Fail" if item_type == "key" else "N/A"
 
 
 def _cosmetic(raw: dict) -> list[str]:
@@ -109,6 +132,7 @@ def _normalize(raw: dict) -> dict:
     if isinstance(items, list):
         items = {_text(i.get("name")): _text(i.get("status")) for i in items if isinstance(i, dict)}
     results = [r for r in (raw.get("results") or []) if isinstance(r, dict) and _text(r.get("id"))]
+    method, implied_result = _sanitize(_first(san, "method") or raw.get("dataSanitization"))
     return {
         "serial_no": _text(_first(raw, "serial_no", "serial")),
         "traveler_id": _text(_first(raw, "traveler_id", "travelerId")),
@@ -116,8 +140,8 @@ def _normalize(raw: dict) -> dict:
         "operator": _text(_first(raw, "operator", "tech")),
         "ext_result": _text(_first(raw, "result", "outcome")),
         "items": items, "results": results, "cosmetic": _cosmetic(raw),
-        "method": _method(_first(san, "method") or raw.get("dataSanitization")),
-        "s_result": _text(san.get("result")),
+        "method": method,
+        "s_result": _text(san.get("result")) or implied_result,
         "s_date": _text(san.get("date")),
         "storage_type": _text(_first(san, "storage_type") or raw.get("storageType")),
         "storage_size": _text(_first(san, "storage_size") or raw.get("storageSize")),
@@ -130,7 +154,7 @@ def _normalize(raw: dict) -> dict:
     }
 
 
-def _items_from_results(conn, results: list[dict], errors: list[str]) -> list[dict]:
+def _items_from_results(conn, results: list[dict], errors: list[str], warnings: list[str]) -> list[dict]:
     """Every reported result becomes a test item (model config is not a filter for API uploads)."""
     out, seen = [], set()
     for r in results:
@@ -145,17 +169,19 @@ def _items_from_results(conn, results: list[dict], errors: list[str]) -> list[di
         seen.add(iid)
         st = _STATUS.get(_norm(r.get("result")), "")
         if not st:
-            errors.append(f"item '{label}': unknown result '{r.get('result')}'")
-            st = "N/A"
+            st = _unknown_status(typ)
+            warnings.append(f"item '{label}': unknown result '{r.get('result')}', recorded as {st}")
         out.append({"id": iid, "code": code, "type": typ, "label": label, "status": st})
     return out
 
 
-def parse_external(conn, raw: dict) -> tuple[dict, list[str]]:
-    """Build the same `data` dict routes._collect() produces. Result/Marks are recomputed here."""
+def parse_external(conn, raw: dict) -> tuple[dict, list[str], list[str]]:
+    """Build the same `data` dict routes._collect() produces. Result/Marks are recomputed here.
+    Returns (data, errors, warnings): errors block the upload, warnings are reported but saved."""
     errors: list[str] = []
+    warnings: list[str] = []
     if not isinstance(raw, dict):
-        return {}, ["JSON root must be an object"]
+        return {}, ["JSON root must be an object"], []
     n = _normalize(raw)
 
     if not n["serial_no"]:
@@ -165,7 +191,7 @@ def parse_external(conn, raw: dict) -> tuple[dict, list[str]]:
     if not n["manufacturer"] or not n["model"]:
         errors.append("manufacturer and model are required")
     if errors:
-        return {}, errors
+        return {}, errors, warnings
 
     # Model: reuse existing, otherwise create with the generic item set (same as the "Other" entry option).
     model = db.find_model(conn, n["manufacturer"], n["model"])
@@ -182,7 +208,7 @@ def parse_external(conn, raw: dict) -> tuple[dict, list[str]]:
     model_items = None
     if n["results"]:
         # Inspection-tool format: show every reported result as-is.
-        items = _items_from_results(conn, n["results"], errors)
+        items = _items_from_results(conn, n["results"], errors, warnings)
         if new_model:   # new model gets the reported set instead of the generic one
             model_items = [{"id": i["id"], "type": i["type"], "label_override": i["label"]} for i in items]
     else:
@@ -197,8 +223,8 @@ def parse_external(conn, raw: dict) -> tuple[dict, list[str]]:
                 used.add(key)
                 st = _STATUS.get(_norm(reported[key]), "")
                 if not st:
-                    errors.append(f"item '{it['label']}': unknown status '{reported[key]}'")
-                    st = "N/A"
+                    st = _unknown_status(it.get("type"))
+                    warnings.append(f"item '{it['label']}': unknown status '{reported[key]}', recorded as {st}")
             items.append({**it, "status": st})
         extra = [k for k in n["items"] if _norm(k) not in used]
         if extra:
@@ -243,4 +269,4 @@ def parse_external(conn, raw: dict) -> tuple[dict, list[str]]:
     }
     data["result"] = logic.compute_result(items, method, s_result)
     data["marks"] = logic.build_marks(method, s_result, s_date, n["cosmetic"], items, n["storage_type"])
-    return data, errors
+    return data, errors, warnings
