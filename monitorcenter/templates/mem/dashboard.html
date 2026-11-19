@@ -62,12 +62,15 @@
 .sn-cell { color:var(--accent); font-weight:600; }
 .evererr { color:var(--warn); margin-left:5px; cursor:help; }
 
+.clock-warn { color:#e07b3a; margin-left:6px; cursor:help; }
 .badge.suspect { background:rgba(224,123,58,0.15); color:#e07b3a; box-shadow:inset 0 0 0 1px rgba(224,123,58,0.35); }
 
 /* ── SN / Report detail panel ───────────────────────────────────────────── */
 .detail-panel { background:rgba(0,210,255,0.04); border:1px solid rgba(0,210,255,0.18); border-radius:8px; padding:18px 20px; margin:2px 0 10px; }
 .detail-head { display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:14px; }
-.detail-head .t { font-size:1.1em; font-weight:700; color:var(--accent); font-family:ui-monospace,monospace; }
+.detail-head .t { font-size:1.1em; font-weight:700; color:var(--text-primary); font-family:ui-monospace,monospace; }
+.detail-section-title { font-size:0.85em; font-weight:700; letter-spacing:0.1em; text-transform:uppercase; color:var(--accent); background:rgba(0,210,255,0.08); border-left:3px solid var(--accent); padding:5px 10px; margin-bottom:10px; }
+.detail-section-title .cnt { color:var(--text-secondary); font-weight:400; margin-left:6px; text-transform:none; letter-spacing:0; }
 .detail-head .s { font-size:0.8em; color:var(--text-secondary); margin-top:3px; }
 .hrow { border-left:2px solid var(--border); padding:10px 0 10px 16px; margin-top:8px; position:relative; }
 .hrow.warn { border-left-color:var(--warn); }
@@ -217,7 +220,7 @@
                 <template x-for="r in searchReports" :key="r.report_uid">
                   <tbody>
                     <tr class="data-row" @click="toggleReport(r.report_uid)">
-                      <td x-text="r.test_start ?? '—'"></td>
+                      <td><span x-text="r.test_start ?? '—'"></span><span x-show="r.clock_suspect" class="clock-warn" :title="'测试机时钟异常 — 报告原始时间 ' + (r.test_start_raw ?? '?') + '，已按上传时间修正'">⚠</span></td>
                       <td x-text="(r.system_mfr ?? '') + ' ' + (r.system_product ?? '')"></td>
                       <td class="mono" x-text="r.system_sn ?? '—'"></td>
                       <td x-text="r.modules_count ?? '—'"></td>
@@ -481,7 +484,7 @@
                 <tbody>
                   <tr class="data-row" @click="toggleReport(r.report_uid)">
                     <td x-text="(r.report_date ?? '—').substring(0,16)"></td>
-                    <td class="mono" x-text="r.test_start ?? '—'"></td>
+                    <td class="mono"><span x-text="r.test_start ?? '—'"></span><span x-show="r.clock_suspect" class="clock-warn" :title="'测试机时钟异常 — 报告原始时间 ' + (r.test_start_raw ?? '?') + '，已按上传时间修正'">⚠</span></td>
                     <td x-text="(r.system_mfr ?? '') + ' ' + (r.system_product ?? '')"></td>
                     <td class="mono" x-text="r.system_sn ?? '—'"></td>
                     <td x-text="r.modules_count ?? '—'"></td>
@@ -807,7 +810,7 @@ function memApp() {
             </div>
             <span class="badge ${this.badgeClass(m.current_status)}">${m.current_status}</span>
           </div>
-          <div style="font-size:0.7em;letter-spacing:0.1em;text-transform:uppercase;color:var(--text-secondary);margin-bottom:6px;">Test History</div>
+          <div class="detail-section-title">Test History<span class="cnt">(all ${m.test_count} record(s))</span></div>
           ${hist}
         </div>`;
     },
@@ -840,6 +843,7 @@ function memApp() {
               <table class="mem-table"><thead><tr><th>Test</th><th>Passed</th><th>Errors</th></tr></thead><tbody>${testRows}</tbody></table>
               ${errRows ? `<div style="font-size:0.7em;letter-spacing:0.1em;text-transform:uppercase;color:var(--text-secondary);margin:14px 0 8px;">Errors</div><div class="errbox" style="margin-top:0;">${errRows}</div>` : ''}
               <div class="kv-grid" style="margin-top:14px;">
+                ${r.clock_suspect ? `<b>Rig Clock</b><span class="clock-warn" style="margin-left:0;">⚠ 测试机时钟异常：报告原始时间 ${r.test_start_raw ?? '?'}，Test Start 已按上传时间修正 — 请校正该机 BIOS 时间</span>` : ''}
                 <b>Folder</b><span class="mono">${r.source_dir || '/'}</span>
                 <b>File</b><span class="mono">${r.source_file ?? '—'}</span>
               </div>

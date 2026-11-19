@@ -56,7 +56,9 @@ CREATE TABLE IF NOT EXISTS mem_reports (
   unparsed_error_lines    INTEGER DEFAULT 0,
   parse_ok          INTEGER DEFAULT 1,
   parse_note        TEXT,
-  excluded          INTEGER DEFAULT 0
+  excluded          INTEGER DEFAULT 0,
+  test_start_raw    TEXT,
+  clock_suspect     INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_rep_date ON mem_reports(test_date);
 CREATE INDEX IF NOT EXISTS idx_rep_sysn ON mem_reports(system_sn);
@@ -248,6 +250,12 @@ def init_db(db_path: str) -> None:
         # this pattern fixes (spurious "disk I/O error" under write load).
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(_SCHEMA)
+        # Columns added after go-live — CREATE TABLE IF NOT EXISTS won't add
+        # them to an existing db.
+        have = {r[1] for r in conn.execute("PRAGMA table_info(mem_reports)")}
+        for col, ddl in (("test_start_raw", "TEXT"), ("clock_suspect", "INTEGER DEFAULT 0")):
+            if col not in have:
+                conn.execute(f"ALTER TABLE mem_reports ADD COLUMN {col} {ddl}")
         conn.commit()
     finally:
         conn.close()
@@ -338,7 +346,7 @@ def upsert_report(conn: sqlite3.Connection, report: dict, excluded: bool = False
         "mem_speed_low", "mem_speed_high", "ecc_polling",
         "tests_completed", "tests_passed", "ecc_ce", "ecc_ue",
         "has_unattributed_errors", "unparsed_error_lines", "parse_ok", "parse_note",
-        "excluded",
+        "excluded", "test_start_raw", "clock_suspect",
     ]
     values = [report.get(f) for f in fields]
     placeholders = ", ".join("?" * len(fields))
