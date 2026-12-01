@@ -148,6 +148,16 @@ def upsert(module: str, envelope: dict, sns: Iterable[dict], history_path: str) 
             conn.close()
 
 
+def indexed_paths(module: str) -> set[str]:
+    """history_path of every indexed envelope of `module`."""
+    conn = _open()
+    try:
+        return {r[0] for r in conn.execute(
+            "SELECT history_path FROM envelopes WHERE module = ?", (module,))}
+    finally:
+        conn.close()
+
+
 def delete_by_history_path(history_path: str) -> None:
     """Remove an envelope row (and its envelope_sns rows via cascade)
     matching this history_path. No-op if not present."""

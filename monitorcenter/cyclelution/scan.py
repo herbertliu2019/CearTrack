@@ -45,6 +45,40 @@ def evaluate_one(history_path, envelope=None, config=None, wipe_fn=None, db_path
     return result.status
 
 
+def backfill_unindexed(module="laptop", db_path=None) -> int:
+    """Register history files that exist on disk but are missing from the SN
+    index. An upload writes its files first and the index second; if the index
+    write failed (locked DB), the record is visible on the dashboard but has no
+    sync row, so scan_pending never sees it. Index it and give it a 'pending'
+    row here so the loop below evaluates it. Returns the count."""
+    import importlib
+    from core import index_db, storage
+    hist = storage.get_base_history_dir(module)
+    if not hist.exists():
+        return 0
+    try:
+        sns_fn = importlib.import_module(f"modules.{module}.module")._module.extract_searchable_sns
+    except Exception:
+        sns_fn = None
+    have = index_db.indexed_paths(module)
+    n = 0
+    for p in hist.rglob("*.json"):
+        hp = str(p)
+        if hp in have:
+            continue
+        try:
+            env = json.loads(p.read_text(encoding="utf-8"))
+            sns = sns_fn(env) if sns_fn else [{"sn": env.get("sn", ""), "kind": "system"}]
+            index_db.upsert(module, env, sns, hp)
+            sync_state.ensure_pending(hp, sn=env.get("sn"), record_ts=env.get("timestamp"),
+                                      module=module, db_path=db_path)
+            n += 1
+            print(f"[scan] backfilled unindexed record: {hp}")
+        except Exception as e:
+            print(f"[scan] backfill failed for {hp}: {e}")
+    return n
+
+
 def scan_pending(config=None, wipe_fn=None, db_path=None,
                   module="laptop", context_builder=None, gate_fn=None) -> dict:
     """Re-evaluate every pending record of this module. Returns a summary dict."""
@@ -52,7 +86,11 @@ def scan_pending(config=None, wipe_fn=None, db_path=None,
     wipe_fn = wipe_fn or wipe_lookup.lookup
 
     summary = {"scanned": 0, "ready": 0, "pending": 0, "missing_file": 0,
-               "errors": 0, "superseded": 0}
+               "errors": 0, "superseded": 0, "backfilled": 0}
+    try:
+        summary["backfilled"] = backfill_unindexed(module=module, db_path=db_path)
+    except Exception as e:
+        print(f"[scan] backfill_unindexed error: {e}")
     for row in sync_state.list_by_status("pending", module=module, db_path=db_path):
         hp = row["history_path"]
         summary["scanned"] += 1
