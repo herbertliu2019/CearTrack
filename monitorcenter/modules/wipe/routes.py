@@ -140,6 +140,10 @@ def api_scan():
         return jsonify({"error": "database busy, please retry", "detail": str(e)}), 503
 
     force = request.args.get("force", "0") == "1"
+    if force:
+        offline = scanner.offline_roots()
+        if offline:
+            return jsonify({"status": "roots_offline", "offline": offline})
 
     def _run():
         if force:

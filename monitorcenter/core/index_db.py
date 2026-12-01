@@ -45,14 +45,25 @@ CREATE INDEX IF NOT EXISTS idx_envelope_sns_sn ON envelope_sns(sn);
 """
 
 _lock = threading.Lock()
+_wal_set = False
+_wal_lock = threading.Lock()  # separate from _lock: callers hold _lock around _open()
 
 
 def _open() -> sqlite3.Connection:
+    global _wal_set
     config.INDEX_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(config.INDEX_DB_PATH))
+    conn = sqlite3.connect(str(config.INDEX_DB_PATH), timeout=30.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=30000")
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
+    # journal_mode is persisted in the db file — set it once per process,
+    # not on every connection: re-issuing it while cyclelution's *_sync
+    # writers share this file surfaced as spurious "disk I/O error".
+    if not _wal_set:
+        with _wal_lock:
+            if not _wal_set:
+                conn.execute("PRAGMA journal_mode = WAL")
+                _wal_set = True
     return conn
 
 
@@ -135,6 +146,16 @@ def upsert(module: str, envelope: dict, sns: Iterable[dict], history_path: str) 
                 return envelope_id
         finally:
             conn.close()
+
+
+def indexed_paths(module: str) -> set[str]:
+    """history_path of every indexed envelope of `module`."""
+    conn = _open()
+    try:
+        return {r[0] for r in conn.execute(
+            "SELECT history_path FROM envelopes WHERE module = ?", (module,))}
+    finally:
+        conn.close()
 
 
 def delete_by_history_path(history_path: str) -> None:

@@ -313,7 +313,7 @@ def parse_report(html_text: str) -> dict:
         "report_date": None, "generated_by": None, "overall_result": None,
         "system_mfr": None, "system_product": None, "system_sn": None,
         "baseboard_mfr": None, "baseboard_product": None, "baseboard_sn": None,
-        "cpu_type": None, "ram_config": None,
+        "cpu_type": None, "ram_config": None, "bios_date": None,
         "slots_count": None, "modules_count": None,
         "test_start": None, "elapsed": None, "elapsed_sec": None,
         "mem_range": None, "mem_size_mb": None, "cpu_sel_mode": None,
@@ -337,6 +337,11 @@ def parse_report(html_text: str) -> dict:
     def finalize_dimm():
         nonlocal cur_dimm
         if cur_dimm is None:
+            return
+        # Partially populated boards are normal on the test bench — an empty
+        # slot is not a parse issue, just drop it.
+        if "EMPTY" in (cur_dimm.get("spec_raw") or "").upper():
+            cur_dimm = None
             return
         sn = (cur_dimm.get("module_sn") or "").strip().upper()
         if not sn or sn == "N/A" or not cur_dimm.get("vendor"):
@@ -370,7 +375,7 @@ def parse_report(html_text: str) -> dict:
             elif label == "Baseboard":
                 parent = "baseboard"
             elif label == "BIOS":
-                parent = None
+                parent = "bios"
             elif label == "CPU Type":
                 result["cpu_type"] = value
                 parent = None
@@ -393,9 +398,10 @@ def parse_report(html_text: str) -> dict:
                 except ValueError:
                     pass
                 parent = None
-            elif label.startswith("DIMM "):
+            elif re.match(r"DIMM\s*\S", label):
+                # "DIMM A1" (X10DRL) or "DIMMA1" (X12SPA) depending on board SMBIOS
                 finalize_dimm()
-                slot = label.split(" ", 1)[1].strip()
+                slot = re.sub(r"^DIMM\s*", "", label).strip()
                 cur_dimm = _parse_dimm_spec(slot, value)
                 parent = "dimm"
             elif parent == "dimm" and cur_dimm is not None:
@@ -417,6 +423,13 @@ def parse_report(html_text: str) -> dict:
                                 "channel": int(chm.group(1)),
                                 "slot": int(chm.group(2)),
                             }
+            elif parent == "bios":
+                # MM/DD/YYYY — a CMOS reset sets the RTC back to this date,
+                # used by scanner.effective_test_start() to spot it.
+                if label == "Release Date":
+                    dm = re.match(r"(\d{1,2})/(\d{1,2})/(\d{4})", value)
+                    if dm:
+                        result["bios_date"] = f"{dm.group(3)}-{int(dm.group(1)):02d}-{int(dm.group(2)):02d}"
             elif parent in ("system", "baseboard"):
                 if label == "Manufacturer":
                     result[f"{parent}_mfr"] = value

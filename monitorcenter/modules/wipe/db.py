@@ -1,5 +1,28 @@
+import logging
+import os
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
+
+logger = logging.getLogger(__name__)
+
+# A live scan checkpoints every 500 files; no update for this long means the
+# scan thread is gone (restart / crash) and the running flag is left over.
+SCAN_STALE_AFTER = timedelta(minutes=15)
+
+# Purging more than this share of all rows means something is wrong with a share,
+# not that the logs were really deleted.
+PURGE_MAX_RATIO = 0.05
+
+
+def _confirmed_missing(path: str) -> bool:
+    """True only on a definite "no such file"; any other error keeps the row."""
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
 
 
 def init_db(db_path: str) -> None:
@@ -145,7 +168,11 @@ def upsert_record(conn: sqlite3.Connection, record: dict, commit: bool = True) -
 def purge_missing_logs(conn: sqlite3.Connection, existing_paths: set[str]) -> int:
     """Delete DB rows whose log file no longer exists on disk. Returns deleted count."""
     rows = conn.execute("SELECT log_path FROM wipe_records").fetchall()
-    to_delete = [r[0] for r in rows if r[0] not in existing_paths]
+    to_delete = [r[0] for r in rows
+                 if r[0] not in existing_paths and _confirmed_missing(r[0])]
+    if len(to_delete) > len(rows) * PURGE_MAX_RATIO:
+        logger.warning(f"[WipeDB] purge aborted: {len(to_delete)} of {len(rows)} rows look missing")
+        return 0
     if to_delete:
         conn.executemany("DELETE FROM wipe_records WHERE log_path = ?",
                          [(p,) for p in to_delete])
@@ -268,7 +295,12 @@ def get_scan_status(conn: sqlite3.Connection) -> dict:
             "running": 0, "total": 0, "done": 0, "errors": 0,
             "scan_type": None, "started_at": None, "updated_at": None,
         }
-    return dict(row)
+    status = dict(row)
+    if status.get("running"):
+        updated = status.get("updated_at")
+        if not updated or datetime.now() - datetime.fromisoformat(updated) > SCAN_STALE_AFTER:
+            status["running"] = 0
+    return status
 
 
 def upsert_scan_status(conn: sqlite3.Connection, **kwargs) -> None:

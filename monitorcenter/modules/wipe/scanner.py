@@ -48,6 +48,19 @@ class WipeScanner:
         ]
         self.db_path = db_path
         init_db(db_path)
+        # set when any root/subtree can't be read; run_force must not purge then
+        self._walk_failed = False
+
+    def offline_roots(self) -> list[str]:
+        """Roots that can't be listed or are empty (unmounted mount point)."""
+        offline = []
+        for r in self.log_roots:
+            try:
+                if not any(r["path"].iterdir()):
+                    offline.append(str(r["path"]))
+            except OSError:
+                offline.append(str(r["path"]))
+        return offline
 
     def make_win_path(self, log_path: Path) -> str:
         """Find which root this log belongs to and build the Windows UNC path."""
@@ -106,10 +119,12 @@ class WipeScanner:
         try:
             if not root.exists():
                 logger.warning(f"[WipeScanner] root does not exist, skipping: {root}")
+                self._walk_failed = True
                 return year_dirs
             items = list(root.iterdir())
         except OSError as e:
             logger.error(f"[WipeScanner] cannot read root {root}: {e}")
+            self._walk_failed = True
             return year_dirs
         for item in items:
             try:
@@ -124,6 +139,7 @@ class WipeScanner:
                             year_dirs.append(sub)   # root/Makor/YYYY/
             except OSError as e:
                 logger.warning(f"[WipeScanner] skip subtree {item}: {e}")
+                self._walk_failed = True
                 continue
         return year_dirs
 
@@ -134,6 +150,7 @@ class WipeScanner:
                 month_iter = sorted(year_dir.iterdir())
             except OSError as e:
                 logger.warning(f"[WipeScanner] cannot list {year_dir}: {e}")
+                self._walk_failed = True
                 continue
             for month_dir in month_iter:
                 if not month_dir.is_dir() or not _is_month_dir(month_dir.name):
@@ -145,13 +162,18 @@ class WipeScanner:
                             files.append(f)
                 except OSError as e:
                     logger.warning(f"[WipeScanner] cannot walk {month_dir}: {e}")
+                    self._walk_failed = True
                     continue
         return files
 
     def collect_all(self) -> list[Path]:
+        self._walk_failed = False
         files = []
         for r in self.log_roots:
-            files.extend(self._collect_from_root(r["path"]))
+            found = self._collect_from_root(r["path"])
+            if not found:
+                self._walk_failed = True
+            files.extend(found)
         return files
 
     def collect_incremental(self) -> list[Path]:
@@ -276,10 +298,15 @@ class WipeScanner:
         """Re-parse every log file and remove DB records for deleted files."""
         files = self.collect_all()
         existing_paths = {str(f) for f in files}
-        # purge records whose source file is gone
-        conn = get_conn(self.db_path)
-        purged = purge_missing_logs(conn, existing_paths)
-        conn.close()
+        # purge records whose source file is gone -- only if every root was fully
+        # readable, otherwise an offline share would wipe all of its records
+        purged = 0
+        if self._walk_failed:
+            logger.warning("[WipeScanner] a log root is unreadable or empty, purge skipped")
+        else:
+            conn = get_conn(self.db_path)
+            purged = purge_missing_logs(conn, existing_paths)
+            conn.close()
         result = self._process_files(files, "force", force=True)
         result["purged"] = purged
         return result

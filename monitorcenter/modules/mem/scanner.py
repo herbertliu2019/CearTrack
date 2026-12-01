@@ -13,12 +13,46 @@ import fnmatch
 import logging
 import os
 import shutil
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from modules.mem import db
 from modules.mem.parser import parse_file, compute_module_statuses
 
 logger = logging.getLogger("mem.scanner")
+
+# Test-rig RTC sanity checks. Reference time is the server-side upload time
+# (file mtime — api_upload writes the file on receipt; server is NTP-synced).
+# Rig RTCs normally run on UTC (7–8h ahead of the PST server), and reports
+# are sometimes uploaded days late, so "older than upload" is NOT a signal.
+CLOCK_MAX_AHEAD = timedelta(hours=14)    # beyond any timezone offset -> future
+BIOS_RESET_WINDOW = timedelta(days=7)    # CMOS reset puts RTC at BIOS build date
+
+
+def effective_test_start(test_start: str | None, elapsed_sec: int | None,
+                         upload_dt: datetime, bios_date: str | None = None
+                         ) -> tuple[str | None, bool]:
+    """Returns (test_start to use, clock_suspect).
+
+    The report's Test Start Time comes from the test rig's RTC. After a CMOS
+    reset it reads the BIOS release date (X12SPA: 2025-09-24, seen on
+    2026-11-18/19). Suspect when the test is dated within BIOS_RESET_WINDOW
+    of the BIOS release (or before it), or in the future vs upload; then fall
+    back to upload time minus elapsed.
+    """
+    fallback = (upload_dt - timedelta(seconds=elapsed_sec or 0)).strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        ts = datetime.strptime((test_start or "")[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return fallback, True
+    if ts > upload_dt + CLOCK_MAX_AHEAD:
+        return fallback, True
+    if bios_date:
+        try:
+            if ts < datetime.strptime(bios_date, "%Y-%m-%d") + BIOS_RESET_WINDOW:
+                return fallback, True
+        except ValueError:
+            pass
+    return test_start, False
 
 
 class MemScanner:
@@ -142,6 +176,15 @@ class MemScanner:
 
             statuses, has_unattributed = compute_module_statuses(record)
             record["_statuses"] = statuses
+
+            record["test_start_raw"] = record.get("test_start")
+            record["test_start"], suspect = effective_test_start(
+                record["test_start_raw"], record.get("elapsed_sec"),
+                datetime.fromtimestamp(st.st_mtime), record.get("bios_date"))
+            record["clock_suspect"] = 1 if suspect else 0
+            if suspect:
+                logger.warning(f"[MemScanner] rig clock suspect ({record['test_start_raw']}), "
+                               f"using {record['test_start']}: {path}")
 
             test_date = (record.get("test_start") or "")[:10] or None
             excluded = 1 if (test_date and test_date < self.go_live_date) else 0

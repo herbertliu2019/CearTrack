@@ -221,12 +221,22 @@ def api_upload():
 
     envelope = _module.extract_envelope(raw)
     paths = storage.write_envelope(_module.name, envelope["sn"], envelope)
-    index_db.upsert(
-        _module.name,
-        envelope,
-        _module.extract_searchable_sns(envelope),
-        paths["history_path"],
-    )
+    # The files are already on disk here. If the index write fails (e.g. a
+    # locked DB) don't 500 the upload — log loudly and carry on; Cyclelution's
+    # Rescan (scan.backfill_unindexed) picks up history files missing from
+    # the index.
+    try:
+        index_db.upsert(
+            _module.name,
+            envelope,
+            _module.extract_searchable_sns(envelope),
+            paths["history_path"],
+        )
+    except Exception as e:
+        import traceback
+        print(f"[{_module.name}] INDEX WRITE FAILED for {envelope['sn']} "
+              f"({paths['history_path']}): {e} - Rescan will backfill it")
+        traceback.print_exc()
 
     try:
         from modules.gpu.pdf_generator import generate_pdf
